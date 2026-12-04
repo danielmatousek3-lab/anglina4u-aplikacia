@@ -48,6 +48,27 @@ function say(t, rate = .92, noVoice = false) {
   busy ? setTimeout(run, 90) : run();
 }
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+/* Edge a aplikácia pre Windows rozpoznávanie reči síce majú, ale často nevráti nič: tam rovno nahrávame a prehráme */
+let srBroken = false;
+const useSR = () => !!SR && !srBroken && !/Edg\//.test(navigator.userAgent) && !window.a4uDesktop;
+const MediaRecorderOk = !!(window.MediaRecorder && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+/* nahrá hlas, kým študent hovorí (koniec po 1 s ticha, najviac 6 s); cb(url | null, dôvod) */
+function recordVoice(cb) {
+  if (!MediaRecorderOk) return cb(null, "unsupported");
+  navigator.mediaDevices.getUserMedia({ audio: true }).then(st => {
+    const rec = new MediaRecorder(st), parts = [], AC = window.AudioContext || window.webkitAudioContext, ac = AC ? new AC() : null;
+    let an = null, buf = null, heard = !ac, last = 0; const t0 = Date.now();
+    if (ac) { an = ac.createAnalyser(); an.fftSize = 1024; ac.createMediaStreamSource(st).connect(an); buf = new Uint8Array(an.fftSize); }
+    rec.ondataavailable = e => { if (e.data && e.data.size) parts.push(e.data); };
+    rec.onstop = () => { st.getTracks().forEach(x => x.stop()); if (ac) ac.close().catch(() => { }); cb(heard ? URL.createObjectURL(new Blob(parts, { type: rec.mimeType || "audio/webm" })) : null, heard ? "" : "silent"); };
+    rec.start();
+    const iv = setInterval(() => {
+      const now = Date.now();
+      if (an) { an.getByteTimeDomainData(buf); let p = 0; for (let i = 0; i < buf.length; i++) p = Math.max(p, Math.abs(buf[i] - 128)); if (p > 14) { heard = true; last = now; } }
+      if (now - t0 > 6000 || (an && heard && now - last > 1000) || (!an && now - t0 > 3500)) { clearInterval(iv); if (rec.state === "recording") rec.stop(); }
+    }, 50);
+  }).catch(() => cb(null, "not-allowed"));
+}
 /* cb(výsledky | null, dôvod chyby). Vždy sa zavolá práve raz, aj keď nik nič nepovie. */
 function listen(cb) {
   if (!SR) return cb(null, "unsupported");
@@ -243,8 +264,27 @@ function runSteps({ title, steps, onDone }) {
         box.innerHTML = `<div class="prompt">${esc(s.p)}</div><div class="prompt" style="text-align:center;font-size:44px">„${esc(s.a)}“</div><p class="muted" style="text-align:center">${esc(s.sk || "")}</p><div style="text-align:center;display:flex;gap:16px;justify-content:center"><button class="speak-btn" id="sp" title="Vypočuj si">🔊</button><button class="speak-btn" id="mic" title="Nahraj sa">🎤</button></div><p class="small muted" id="hint" style="text-align:center">${SR ? "Stlač 🎤 a povedz vetu." : "Rozpoznávanie reči tu nie je dostupné (použi Chrome alebo Edge). Povedz vetu nahlas a potvrď."}</p>`;
         $("#sp").onclick = () => say(s.a); setTimeout(() => say(s.a), 250);
         const fin = ok => { feedback(ok, s.a, next); };
-        chk.disabled = SR ? true : false; chk.textContent = "Povedal som to"; if (!SR) chk.onclick = () => fin(true);
-        $("#mic").onclick = () => { const m = $("#mic"); m.classList.add("rec"); $("#hint").textContent = "Počúvam…"; listen((r, why) => { m.classList.remove("rec"); if (!r) { $("#hint").textContent = micMsg(why) + " Alebo vetu potvrď tlačidlom."; chk.disabled = false; chk.textContent = "Povedal som to"; chk.onclick = () => fin(true); return; } const t = norm(s.a).split(" "); const best = Math.max(...r.map(x => { const w = norm(x).split(" "); return t.filter(y => w.includes(y)).length / t.length; })); $("#hint").textContent = `Počul som: „${r[0]}“`; fin(best >= .7); }); };
+        const hint = t => { $("#hint").textContent = t; }, m = $("#mic");
+        const allowOk = () => { chk.disabled = false; chk.textContent = "Povedal som to"; chk.onclick = () => fin(true); };
+        chk.textContent = "Povedal som to"; chk.disabled = useSR(); if (!useSR()) chk.onclick = () => fin(true);
+        if (!useSR()) hint(MediaRecorderOk ? "Stlač 🎤, povedz vetu a vypočuj si, ako ti to ide. Potom potvrď." : "Povedz vetu nahlas a potvrď.");
+        /* náhradný režim: nahrá hlas, prehrá ho a študent sa porovná s 🔊 */
+        const recMode = () => { m.classList.add("rec"); hint("Hovor teraz… 🎙️"); recordVoice((url, why) => {
+          m.classList.remove("rec"); allowOk();
+          if (!url) return hint(why === "silent" ? "Nič som nepočul. Skontroluj, či mikrofón nie je stíšený (Windows: Nastavenia → Systém → Zvuk → Vstup) a skús znova. Alebo vetu potvrď." : micMsg(why) + " Alebo vetu potvrď tlačidlom.");
+          const au = new Audio(url); au.play().catch(() => { });
+          hint("🎧 Prehral som ti, čo si povedal. Porovnaj s 🔊 a ak to sedí, stlač „Povedal som to“. Znova nahrať: 🎤");
+        }); };
+        m.onclick = () => {
+          if (!useSR()) return recMode();
+          m.classList.add("rec"); hint("Počúvam…");
+          listen((r, why) => {
+            m.classList.remove("rec");
+            if (!r) { if (why !== "not-allowed" && why !== "service-not-allowed") { srBroken = true; hint("Rozpoznávanie reči tu nefunguje, prepínam na nahrávanie. Stlač 🎤 a povedz vetu."); allowOk(); return; } hint(micMsg(why) + " Alebo vetu potvrď tlačidlom."); allowOk(); return; }
+            const t = norm(s.a).split(" "); const best = Math.max(...r.map(x => { const w = norm(x).split(" "); return t.filter(y => w.includes(y)).length / t.length; }));
+            hint(`Počul som: „${r[0]}“`); fin(best >= .7);
+          });
+        };
       }
     });
   }
